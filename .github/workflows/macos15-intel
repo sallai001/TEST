@@ -1,0 +1,70 @@
+name: macos-15-intel-ssh
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-ssh:
+    runs-on: macos-15-intel
+    timeout-minutes: 3600
+
+    steps:
+      - name: Enable SSH and Set Password for runner User
+        run: |
+          # 1. 启动 macOS 的 SSH 守护进程 (macOS 15 推荐使用 launchctl)
+          sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist 2>/dev/null || true
+
+          # 2. 允许密码登录
+          sudo sed -i '' 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+          sudo sed -i '' 's/^#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
+          # 对于普通用户 runner，确保其可以登录
+          sudo sed -i '' 's/^#\?UsePAM.*/UsePAM yes/' /etc/ssh/sshd_config
+
+          # 3. 重启 SSH 服务 (macOS 方式)
+          sudo launchctl stop com.openssh.sshd 2>/dev/null || true
+          sudo launchctl start com.openssh.sshd 2>/dev/null || true
+
+          # 4. 为 runner 用户设置一个临时密码
+          PASSWORD=$(openssl rand -base64 32 | tr -d '/+=\n' | head -c 24)
+          echo "runner:$PASSWORD" | sudo chpasswd
+          echo "SSH_PASSWORD=$PASSWORD" >> $GITHUB_ENV
+
+          # 5. 验证 SSH 端口
+          if sudo lsof -i :22 | grep -q LISTEN; then
+            echo "SSH server is listening on port 22."
+          else
+            echo "WARNING: SSH server may not be listening."
+          fi
+
+      - name: Install and Connect Tailscale
+        uses: tailscale/github-action@v3
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          # 使用 oauth 时请替换为 oauth-client-id 和 oauth-secret
+          # 注意：macOS runner 上无法用 hostname ping，只能用 IP
+
+      - name: Get Tailscale IP and Output Connection Info
+        run: |
+          # 给 Tailscale 一点时间建立连接
+          sleep 10
+          TAILSCALE_IP=$(tailscale ip -4 | head -n1)
+          echo "TAILSCALE_IP=$TAILSCALE_IP" >> $GITHUB_ENV
+
+          echo "=========================================="
+          echo "  macOS Intel SSH 环境已就绪！"
+          echo "=========================================="
+          echo "连接地址: $TAILSCALE_IP"
+          echo "用户名: runner"
+          echo "密码: ${{ env.SSH_PASSWORD }}"
+          echo ""
+          echo "连接命令:"
+          echo "ssh runner@$TAILSCALE_IP"
+          echo "=========================================="
+          echo "此工作流将保持运行，直到您手动取消。"
+
+      - name: Keep Alive
+        run: |
+          while true; do
+            sleep 300
+            echo "[$(date)] 运行中..."
+          done
