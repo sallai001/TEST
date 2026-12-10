@@ -40,65 +40,51 @@ jobs:
             sudo lsof -nP -iTCP:22 -sTCP:LISTEN || true
           fi
 
-      - name: Install Tailscale (macOS via PKG)
+      - name: Install Tailscale (macOS headless CLI)
         run: |
           set -euo pipefail
 
-          # 1. 按架构选择官方 pkg（注意：没有 -latest 这种文件名）
-          ARCH=$(uname -m)
-          case "$ARCH" in
-            x86_64)
-              echo "Detected Intel Mac"
-              PKG_URL="https://pkgs.tailscale.com/stable/Tailscale.pkg"
-              ;;
-            arm64)
-              echo "Detected Apple Silicon (ARM64)"
-              PKG_URL="https://pkgs.tailscale.com/stable/Tailscale-arm64.pkg"
-              ;;
-            *)
-              echo "Unknown architecture: $ARCH"
-              exit 1
-              ;;
-          esac
+          # 装开源 CLI 版（formula），不是 GUI cask
+          # GUI 版依赖 system extension + 图形会话，headless runner 上用不了
+          brew install --formula tailscale
 
-          # 2. 下载并静默安装
-          echo "Downloading: $PKG_URL"
-          curl -fsSL "$PKG_URL" -o /tmp/Tailscale.pkg
-          sudo installer -pkg /tmp/Tailscale.pkg -target /
+          BREW=$(command -v brew)
 
-          # 3. CLI 软链接（macOS 上只有 Tailscale 这一个可执行文件，
-          #    不需要也不存在单独的 tailscaled，不要给它建软链接）
-          TS_CLI="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
-          if [ ! -x "$TS_CLI" ]; then
-            echo "ERROR: Tailscale CLI not found at $TS_CLI"
-            exit 1
-          fi
-          sudo ln -sf "$TS_CLI" /usr/local/bin/tailscale
+          # 用 launchd 把 tailscaled 跑起来（后台守护，无需登录图形界面）
+          sudo "$BREW" services start tailscale
 
-          # 4. 等 launchd 把 daemon 拉起来后登录
+          # 等 daemon 就绪：CLI 版直接用 /usr/local/bin/tailscale，
+          # 不通过软链接调用 App 内二进制，避免 Killed: 9
+          READY=0
           for i in $(seq 1 30); do
-            if /usr/local/bin/tailscale status >/dev/null 2>&1; then
-              echo "tailscaled is running."
+            if sudo tailscale status >/dev/null 2>&1; then
+              READY=1
               break
             fi
             sleep 1
           done
+          if [ "$READY" -ne 1 ]; then
+            echo "ERROR: tailscaled 未能启动"
+            sudo tailscale status || true
+            exit 1
+          fi
 
-          sudo /usr/local/bin/tailscale up \
+          # 加入 tailnet
+          sudo tailscale up \
             --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}" \
             --hostname="gh-runner-${{ github.run_id }}-mac"
 
-          /usr/local/bin/tailscale status
+          sudo tailscale status
 
       - name: Get Tailscale IP and Verify SSH
         run: |
           set -euo pipefail
 
-          TAILSCALE_IP=$(/usr/local/bin/tailscale ip -4 || true)
+          TAILSCALE_IP=$(sudo tailscale ip -4 || true)
 
           if [ -z "$TAILSCALE_IP" ]; then
             echo "ERROR: 无法获取 Tailscale IP，请检查 Tailscale 登录是否成功。"
-            /usr/local/bin/tailscale status || true
+            sudo tailscale status || true
             exit 1
           fi
 
