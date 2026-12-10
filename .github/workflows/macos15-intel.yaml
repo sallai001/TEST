@@ -44,7 +44,7 @@ jobs:
       - name: Install and Connect Tailscale
         uses: tailscale/github-action@v3
         with:
-          auth-key: ${{ secrets.TAILSCALE_AUTH_KEY }} # 注意这里改成了 auth-key
+          auth-key: ${{ secrets.TALESCALE_AUTH_KEY }} # 注意这里改成了 auth-key
 
       - name: Get Tailscale IP and Output Connection Info
         run: |
