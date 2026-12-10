@@ -45,26 +45,32 @@ jobs:
           set -euo pipefail
 
           # 装开源 CLI 版（formula），不是 GUI cask
-          # GUI 版依赖 system extension + 图形会话，headless runner 上用不了
           brew install --formula tailscale
 
           BREW=$(command -v brew)
 
-          # 用 launchd 把 tailscaled 跑起来（后台守护，无需登录图形界面）
+          # 用 launchd 把 tailscaled 跑起来（后台守护，无需图形会话）
           sudo "$BREW" services start tailscale
 
-          # 等 daemon 就绪：CLI 版直接用 /usr/local/bin/tailscale，
-          # 不通过软链接调用 App 内二进制，避免 Killed: 9
+          # 等 daemon 就绪。
+          # 注意：未登录时 `tailscale status` 会输出 "Logged out." 并返回非 0，
+          # 这代表 daemon 正常在跑，不能按退出码判定失败。
           READY=0
           for i in $(seq 1 30); do
-            if sudo tailscale status >/dev/null 2>&1; then
-              READY=1
-              break
+            if pgrep -f "tailscaled" >/dev/null 2>&1; then
+              STATUS_OUT=$(sudo tailscale status 2>&1 || true)
+              if [ -n "$STATUS_OUT" ] && \
+                 ! printf '%s' "$STATUS_OUT" | grep -qi "failed to connect"; then
+                echo "tailscaled is ready: $STATUS_OUT"
+                READY=1
+                break
+              fi
             fi
             sleep 1
           done
           if [ "$READY" -ne 1 ]; then
-            echo "ERROR: tailscaled 未能启动"
+            echo "ERROR: tailscaled 未能启动或 CLI 连不上 daemon"
+            pgrep -fl tailscaled || true
             sudo tailscale status || true
             exit 1
           fi
@@ -75,6 +81,7 @@ jobs:
             --hostname="gh-runner-${{ github.run_id }}-mac"
 
           sudo tailscale status
+
 
       - name: Get Tailscale IP and Verify SSH
         run: |
