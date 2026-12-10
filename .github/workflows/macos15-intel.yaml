@@ -24,7 +24,6 @@ jobs:
           sudo launchctl start com.openssh.sshd 2>/dev/null || true
 
           # 4. 为 root 配置 SSH 公钥
-          #    !! 把下面这行替换成你自己的公钥（对应你本地私钥）!!
           SSH_PUBKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIcckKXe3j/KwULg+eg9RyAqMTzyDyUD44gmOFvAqknO 1667856010@qq.com"
 
           sudo mkdir -p /var/root/.ssh
@@ -34,70 +33,94 @@ jobs:
           sudo chown -R root:wheel /var/root/.ssh
 
           # 5. 验证 SSH 端口
-          if sudo lsof -i :22 | grep -q LISTEN; then
+          if sudo lsof -nP -iTCP:22 -sTCP:LISTEN | grep -q LISTEN; then
             echo "SSH server is listening on port 22."
           else
             echo "WARNING: SSH server may not be listening."
-            sudo lsof -i :22 || true
+            sudo lsof -nP -iTCP:22 -sTCP:LISTEN || true
           fi
 
       - name: Install Tailscale (macOS via PKG)
         run: |
-          # 1. 获取当前架构，下载对应的官方离线 pkg
+          set -euo pipefail
+
+          # 1. 按架构选择官方 pkg（注意：没有 -latest 这种文件名）
           ARCH=$(uname -m)
-          if [ "$ARCH" = "x86_64" ]; then
-            echo "Detected Intel Mac"
-            PKG_URL="https://pkgs.tailscale.com/stable/Tailscale-latest.pkg"
-          elif [ "$ARCH" = "arm64" ]; then
-            echo "Detected Apple Silicon (ARM64)"
-            PKG_URL="https://pkgs.tailscale.com/stable/Tailscale-latest-arm64.pkg"
-          else
-            echo "Unknown architecture: $ARCH"
-            exit 1
-          fi
-          
+          case "$ARCH" in
+            x86_64)
+              echo "Detected Intel Mac"
+              PKG_URL="https://pkgs.tailscale.com/stable/Tailscale.pkg"
+              ;;
+            arm64)
+              echo "Detected Apple Silicon (ARM64)"
+              PKG_URL="https://pkgs.tailscale.com/stable/Tailscale-arm64.pkg"
+              ;;
+            *)
+              echo "Unknown architecture: $ARCH"
+              exit 1
+              ;;
+          esac
+
           # 2. 下载并静默安装
+          echo "Downloading: $PKG_URL"
           curl -fsSL "$PKG_URL" -o /tmp/Tailscale.pkg
           sudo installer -pkg /tmp/Tailscale.pkg -target /
-          
-          # 3. 建立 CLI 软链接，确保命令行可用
-          if [ -f "/Applications/Tailscale.app/Contents/MacOS/Tailscale" ]; then
-            sudo ln -sf /Applications/Tailscale.app/Contents/MacOS/Tailscale /usr/local/bin/tailscale
-            sudo ln -sf /Applications/Tailscale.app/Contents/MacOS/Tailscale /usr/local/bin/tailscaled
-          fi
 
-          # 4. 加载守护进程并连接
-          sudo launchctl load -w /Library/LaunchDaemons/com.tailscale.tailscaled.plist 2>/dev/null || true
-          sleep 3
-          sudo tailscale up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-${{ github.run_id }}-mac
+          # 3. CLI 软链接（macOS 上只有 Tailscale 这一个可执行文件，
+          #    不需要也不存在单独的 tailscaled，不要给它建软链接）
+          TS_CLI="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+          if [ ! -x "$TS_CLI" ]; then
+            echo "ERROR: Tailscale CLI not found at $TS_CLI"
+            exit 1
+          fi
+          sudo ln -sf "$TS_CLI" /usr/local/bin/tailscale
+
+          # 4. 等 launchd 把 daemon 拉起来后登录
+          for i in $(seq 1 30); do
+            if /usr/local/bin/tailscale status >/dev/null 2>&1; then
+              echo "tailscaled is running."
+              break
+            fi
+            sleep 1
+          done
+
+          sudo /usr/local/bin/tailscale up \
+            --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}" \
+            --hostname="gh-runner-${{ github.run_id }}-mac"
+
+          /usr/local/bin/tailscale status
 
       - name: Get Tailscale IP and Verify SSH
         run: |
-          TAILSCALE_IP=$(tailscale ip -4)
-          
+          set -euo pipefail
+
+          TAILSCALE_IP=$(/usr/local/bin/tailscale ip -4 || true)
+
           if [ -z "$TAILSCALE_IP" ]; then
-             echo "ERROR: 无法获取 Tailscale IP，请检查 Tailscale 登录是否成功。"
-             sudo tailscale status
-             exit 1
-          fi
-          
-          echo "TAILSCALE_IP=$TAILSCALE_IP" >> $GITHUB_ENV
-          
-          if sudo lsof -i :22 | grep -q LISTEN; then
-            echo "SSH server is listening on port 22."
-          else
-            echo "ERROR: SSH server may not be running. 请检查第一步的 SSH 启动脚本。"
+            echo "ERROR: 无法获取 Tailscale IP，请检查 Tailscale 登录是否成功。"
+            /usr/local/bin/tailscale status || true
             exit 1
           fi
-          
-          echo "=========================================="
-          echo "  macOS 环境已就绪！"
-          echo "=========================================="
-          echo "连接地址: $TAILSCALE_IP"
-          echo "用户名: root (macOS Runner 限制，只能用 root 登录)"
-          echo "连接命令:"
-          echo "ssh -i C:\Users\sallai\.ssh\id_ed25519 root@$TAILSCALE_IP"
-          echo "=========================================="
+
+          echo "TAILSCALE_IP=$TAILSCALE_IP" >> "$GITHUB_ENV"
+
+          if ! sudo lsof -nP -iTCP:22 -sTCP:LISTEN | grep -q LISTEN; then
+            echo "ERROR: SSH server may not be running. 请检查第一步的 SSH 启动脚本。"
+            sudo lsof -nP -iTCP:22 -sTCP:LISTEN || true
+            exit 1
+          fi
+
+          echo "======================================"
+          echo "  macOS 环境已就绪"
+          echo "======================================"
+          echo "Tailscale IP : $TAILSCALE_IP"
+          echo "主机名称     : gh-runner-${{ github.run_id }}-mac"
+          echo "用户名       : root"
+          echo "端口         : 22"
+          echo ""
+          echo "连接命令（在 Windows 上执行）："
+          echo 'ssh -i C:\Users\sallai\.ssh\id_ed25519 root@'"$TAILSCALE_IP"
+          echo "======================================"
 
       - name: Keep Alive
         run: |
