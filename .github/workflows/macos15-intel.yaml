@@ -41,22 +41,38 @@ jobs:
             sudo lsof -i :22 || true
           fi
 
-      - name: Install Tailscale (macOS)
+      - name: Install Tailscale (macOS via PKG)
         run: |
-          # 1. 使用 Tailscale 官方脚本安装（自适应 Intel / ARM 架构）
-          curl -fsSL https://tailscale.com/install.sh | sh
+          # 1. 获取当前架构，下载对应的官方离线 pkg
+          ARCH=$(uname -m)
+          if [ "$ARCH" = "x86_64" ]; then
+            echo "Detected Intel Mac"
+            PKG_URL="https://pkgs.tailscale.com/stable/Tailscale-latest.pkg"
+          elif [ "$ARCH" = "arm64" ]; then
+            echo "Detected Apple Silicon (ARM64)"
+            PKG_URL="https://pkgs.tailscale.com/stable/Tailscale-latest-arm64.pkg"
+          else
+            echo "Unknown architecture: $ARCH"
+            exit 1
+          fi
           
-          # 2. macOS 需要手动加载守护进程，否则 tailscale 无法启动
+          # 2. 下载并静默安装
+          curl -fsSL "$PKG_URL" -o /tmp/Tailscale.pkg
+          sudo installer -pkg /tmp/Tailscale.pkg -target /
+          
+          # 3. 建立 CLI 软链接，确保命令行可用
+          if [ -f "/Applications/Tailscale.app/Contents/MacOS/Tailscale" ]; then
+            sudo ln -sf /Applications/Tailscale.app/Contents/MacOS/Tailscale /usr/local/bin/tailscale
+            sudo ln -sf /Applications/Tailscale.app/Contents/MacOS/Tailscale /usr/local/bin/tailscaled
+          fi
+
+          # 4. 加载守护进程并连接
           sudo launchctl load -w /Library/LaunchDaemons/com.tailscale.tailscaled.plist 2>/dev/null || true
-          # 等系统稍微缓冲一下再启动连接
           sleep 3
-          
-          # 3. 启动 Tailscale 并登录（使用你配置的 Auth Key）
-          sudo tailscale up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-${{ github.run_id }}-arm
+          sudo tailscale up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-${{ github.run_id }}-mac
 
       - name: Get Tailscale IP and Verify SSH
         run: |
-          # 获取 Tailscale 分配的 IP 地址
           TAILSCALE_IP=$(tailscale ip -4)
           
           if [ -z "$TAILSCALE_IP" ]; then
@@ -67,7 +83,6 @@ jobs:
           
           echo "TAILSCALE_IP=$TAILSCALE_IP" >> $GITHUB_ENV
           
-          # 简单验证 SSH 端口在本机是否监听 (macOS 使用 lsof)
           if sudo lsof -i :22 | grep -q LISTEN; then
             echo "SSH server is listening on port 22."
           else
